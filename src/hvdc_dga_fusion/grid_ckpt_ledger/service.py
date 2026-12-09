@@ -12,6 +12,7 @@ from hvdc_dga_fusion.grid_ckpt_ledger.contracts import (
     DEFAULT_BASELINES_PPM,
     DEFAULT_SCALES_PPM,
     CalibrationSnapshot,
+    IngestBatchRecord,
     LedgerCommitReceipt,
     LedgerStateError,
     OptimisticLockConflict,
@@ -69,8 +70,23 @@ class GridCheckpointLedger:
             CREATE TABLE IF NOT EXISTS retracted_shards (
                 shard_id TEXT PRIMARY KEY, reason TEXT NOT NULL, retracted_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ingest_batches (
+                commit_id TEXT PRIMARY KEY, calib_version TEXT NOT NULL,
+                shard_ids_json TEXT NOT NULL, payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'received',
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+            );
             """
         )
+        # Idempotent migration: older databases lack the decision payload column.
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(snapshot_commits)").fetchall()
+        }
+        if "decision_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE snapshot_commits ADD COLUMN decision_json TEXT"
+            )
 
     def _seed_default_version(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
@@ -177,16 +193,28 @@ class GridCheckpointLedger:
         shard_ids: Sequence[str],
         updated_weights: Sequence[float],
         expected_lock_rev: int,
+        decision_payload: Mapping[str, object] | None = None,
     ) -> LedgerCommitReceipt:
         """Atomically commit updated classifier weights with idempotency & lock guard."""
         if not commit_id or not commit_id.strip():
             raise LedgerStateError("commit_id must be non-empty")
         now_ms = int(time.time() * 1000)
         clean_shards = tuple(sorted({str(s).strip() for s in shard_ids if str(s).strip()}))
+        decision_json = (
+            json.dumps(dict(decision_payload), sort_keys=True)
+            if decision_payload is not None
+            else None
+        )
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             existing = self._conn.execute("SELECT * FROM snapshot_commits WHERE commit_id = ?", (commit_id,)).fetchone()
             if existing is not None:
+                # Idempotent replay: close any pending intake for this order and
+                # return the original receipt without re-applying weight deltas.
+                self._conn.execute(
+                    "UPDATE ingest_batches SET status = 'committed', updated_at_ms = ? WHERE commit_id = ?",
+                    (now_ms, commit_id),
+                )
                 self._conn.execute("COMMIT")
                 return LedgerCommitReceipt(
                     commit_id=str(existing["commit_id"]), calib_version=str(existing["calib_version"]),
@@ -207,19 +235,110 @@ class GridCheckpointLedger:
             new_rev = cur_rev + 1
             new_weights = [float(x) for x in updated_weights]
             self._conn.execute(
-                "INSERT INTO snapshot_commits (commit_id, calib_version, shard_ids_json, weights_json, prev_weights_json, lock_rev_after, status, created_at_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'committed', ?)",
-                (commit_id, calib_version, json.dumps(list(clean_shards)), json.dumps(new_weights), str(meta["weights_json"]), new_rev, now_ms),
+                "INSERT INTO snapshot_commits (commit_id, calib_version, shard_ids_json, weights_json, prev_weights_json, lock_rev_after, status, created_at_ms, decision_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?)",
+                (commit_id, calib_version, json.dumps(list(clean_shards)), json.dumps(new_weights), str(meta["weights_json"]), new_rev, now_ms, decision_json),
             )
             self._conn.execute(
                 "UPDATE ledger_meta SET lock_rev = ?, weights_json = ?, updated_at_ms = ? WHERE singleton_id = 1",
                 (new_rev, json.dumps(new_weights), now_ms),
+            )
+            self._conn.execute(
+                "UPDATE ingest_batches SET status = 'committed', updated_at_ms = ? WHERE commit_id = ?",
+                (now_ms, commit_id),
             )
             self._conn.execute("COMMIT")
             return LedgerCommitReceipt(commit_id=commit_id, calib_version=calib_version, shard_ids=clean_shards, lock_rev=new_rev, deduplicated=False, weights_flat=tuple(new_weights), status="committed")
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
+
+    def begin_ingest(
+        self,
+        commit_id: str,
+        calib_version: str,
+        shard_ids: Sequence[str],
+        payload: Mapping[str, object],
+    ) -> bool:
+        """Record a received-but-not-yet-committed shard batch for crash resume.
+
+        Idempotent per ``commit_id``: the first received payload （原单） is kept;
+        later retries with the same id do not overwrite it. Returns True when the
+        batch was newly registered.
+        """
+        if not commit_id or not commit_id.strip():
+            raise LedgerStateError("commit_id must be non-empty")
+        now_ms = int(time.time() * 1000)
+        clean_shards = tuple(sorted({str(s).strip() for s in shard_ids if str(s).strip()}))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO ingest_batches "
+                "(commit_id, calib_version, shard_ids_json, payload_json, status, created_at_ms, updated_at_ms) "
+                "VALUES (?, ?, ?, ?, 'received', ?, ?)",
+                (
+                    commit_id,
+                    calib_version,
+                    json.dumps(list(clean_shards)),
+                    json.dumps(dict(payload), sort_keys=True),
+                    now_ms,
+                    now_ms,
+                ),
+            )
+            self._conn.execute("COMMIT")
+            return int(cur.rowcount) > 0
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def _row_to_ingest(self, row: sqlite3.Row) -> IngestBatchRecord:
+        payload = json.loads(str(row["payload_json"]))
+        raw_records = payload.get("records", [])
+        return IngestBatchRecord(
+            commit_id=str(row["commit_id"]),
+            calib_version=str(row["calib_version"]),
+            shard_ids=tuple(str(s) for s in json.loads(str(row["shard_ids_json"]))),
+            records=tuple(dict(r) for r in raw_records),
+            cutoff_ts_ms=payload.get("cutoff_ts_ms"),
+            micro_batch_size=int(payload.get("micro_batch_size", 8)),
+            status=str(row["status"]),
+            created_at_ms=int(row["created_at_ms"]),
+        )
+
+    def get_pending_ingest(self, commit_id: str) -> IngestBatchRecord | None:
+        """Return the received-but-uncommitted batch for commit_id, if any."""
+        row = self._conn.execute(
+            "SELECT * FROM ingest_batches WHERE commit_id = ? AND status = 'received'",
+            (commit_id,),
+        ).fetchone()
+        return self._row_to_ingest(row) if row is not None else None
+
+    def get_pending_ingests(self) -> list[IngestBatchRecord]:
+        """List all received-but-uncommitted batches in deterministic arrival order."""
+        rows = self._conn.execute(
+            "SELECT * FROM ingest_batches WHERE status = 'received' ORDER BY created_at_ms ASC, commit_id ASC"
+        ).fetchall()
+        return [self._row_to_ingest(r) for r in rows]
+
+    def get_committed_replay(
+        self, commit_id: str
+    ) -> tuple[LedgerCommitReceipt, dict[str, object]] | None:
+        """Return the stored original receipt and decision payload for a committed order."""
+        row = self._conn.execute(
+            "SELECT * FROM snapshot_commits WHERE commit_id = ?", (commit_id,)
+        ).fetchone()
+        if row is None or row["decision_json"] is None:
+            return None
+        receipt = LedgerCommitReceipt(
+            commit_id=str(row["commit_id"]),
+            calib_version=str(row["calib_version"]),
+            shard_ids=tuple(str(s) for s in json.loads(str(row["shard_ids_json"]))),
+            lock_rev=int(row["lock_rev_after"]),
+            deduplicated=True,
+            weights_flat=tuple(float(x) for x in json.loads(str(row["weights_json"]))),
+            status=str(row["status"]),
+        )
+        return receipt, json.loads(str(row["decision_json"]))
 
     def rollback_to_version(self, target_version: str, expected_lock_rev: int | None = None) -> RollbackReport:
         """Roll back to target_version and invalidate all newer-version commits."""

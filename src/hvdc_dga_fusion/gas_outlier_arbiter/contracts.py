@@ -52,3 +52,40 @@ class ArbitrationDecision:
             "coherent_elevated_channels": self.coherent_elevated_channels,
             "blocked_shards": list(self.blocked_shards),
         }
+
+
+@dataclass(frozen=True)
+class ShiftScopeDecision:
+    """Arbitrated output scope for the current shift at sparse-station sites.
+
+    The scope is causal (only shards received at or before ``shift_cutoff_ts_ms``)
+    and strictly local: stations that did not report are listed as absent and are
+    never imputed from neighbor-station data, so local gas ratios stay unbiased.
+    """
+
+    shift_id: str
+    shift_cutoff_ts_ms: int
+    expected_stations: tuple[str, ...]
+    reported_stations: tuple[str, ...]
+    absent_stations: tuple[str, ...]
+    in_scope_shards: tuple[str, ...]
+    deferred_shards: tuple[str, ...]
+    station_shard_map: dict[str, tuple[str, ...]]
+    coverage_ratio: float
+    borrow_neighbor_data: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "shift_id": self.shift_id,
+            "shift_cutoff_ts_ms": self.shift_cutoff_ts_ms,
+            "expected_stations": list(self.expected_stations),
+            "reported_stations": list(self.reported_stations),
+            "absent_stations": list(self.absent_stations),
+            "in_scope_shards": list(self.in_scope_shards),
+            "deferred_shards": list(self.deferred_shards),
+            "station_shard_map": {k: list(v) for k, v in sorted(self.station_shard_map.items())},
+            "coverage_ratio": self.coverage_ratio,
+            "borrow_neighbor_data": self.borrow_neighbor_data,
+            "reason": self.reason,
+        }

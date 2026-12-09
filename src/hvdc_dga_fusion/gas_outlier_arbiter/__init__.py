@@ -3,6 +3,7 @@
 from hvdc_dga_fusion.gas_outlier_arbiter.contracts import (
     ArbitrationDecision,
     ArbiterFenceError,
+    ShiftScopeDecision,
     SnapshotFenceState,
 )
 from hvdc_dga_fusion.gas_outlier_arbiter.service import GasOutlierArbiter
@@ -11,5 +12,6 @@ __all__ = [
     "ArbiterFenceError",
     "ArbitrationDecision",
     "GasOutlierArbiter",
+    "ShiftScopeDecision",
     "SnapshotFenceState",
 ]

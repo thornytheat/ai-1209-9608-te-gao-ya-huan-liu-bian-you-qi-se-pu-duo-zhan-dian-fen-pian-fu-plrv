@@ -43,6 +43,9 @@ class BenchProbeReport:
     peak_memory_kib: float
     scaling_ratio_2n_to_n: float
     linear_budget_ok: bool
+    micro_full_time_ratio: float = 0.0
+    micro_full_mem_ratio: float = 0.0
+    microbatch_budget_ok: bool = True
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -52,6 +55,9 @@ class BenchProbeReport:
             "p95_batch_latency_ms": round(self.p95_batch_latency_ms, 4),
             "peak_memory_kib": round(self.peak_memory_kib, 2),
             "scaling_ratio_2n_to_n": round(self.scaling_ratio_2n_to_n, 3),
+            "micro_full_time_ratio": round(self.micro_full_time_ratio, 3),
+            "micro_full_mem_ratio": round(self.micro_full_mem_ratio, 3),
+            "microbatch_budget_ok": self.microbatch_budget_ok,
             "linear_budget_ok": self.linear_budget_ok,
         }
 

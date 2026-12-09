@@ -9,10 +9,12 @@ from hvdc_dga_fusion.dga_ratio_reducer.contracts import ReducedStationSummary
 from hvdc_dga_fusion.gas_outlier_arbiter.contracts import (
     ArbiterFenceError,
     ArbitrationDecision,
+    ShiftScopeDecision,
     SnapshotFenceState,
 )
 from hvdc_dga_fusion.grid_ckpt_ledger.contracts import CalibrationSnapshot
 from hvdc_dga_fusion.oil_fault_accum.contracts import WeightUpdateDelta
+from hvdc_dga_fusion.substation_gas_feed.contracts import GasTelemetrySample
 
 
 class GasOutlierArbiter:
@@ -166,6 +168,58 @@ class GasOutlierArbiter:
             calib_version=summary.calib_version,
             peak_z_magnitude=peak_z,
             coherent_elevated_channels=coherent_channels,
+        )
+
+    def arbitrate_shift_scope(
+        self,
+        retained_samples: Sequence[GasTelemetrySample],
+        deferred_shard_ids: Iterable[str],
+        expected_stations: Sequence[str],
+        shift_cutoff_ts_ms: int,
+        shift_id: str = "",
+    ) -> ShiftScopeDecision:
+        """Arbitrate the current shift's output scope for sparse-station reporting.
+
+        The scope covers exactly the station's own shards received at or before
+        the shift cutoff (waiting for every station would miss shift handover),
+        while absent stations are reported, never imputed from neighbor data
+        (borrowing neighbor telemetry would bias local gas ratios).
+        """
+        expected = tuple(sorted({str(st).strip() for st in expected_stations if str(st).strip()}))
+        per_station: dict[str, set[str]] = {}
+        for sample in retained_samples:
+            per_station.setdefault(sample.station_id, set()).add(sample.shard_id)
+        reported = tuple(sorted(per_station))
+        absent = tuple(st for st in expected if st not in per_station)
+        station_shard_map = {
+            st: tuple(sorted(shards)) for st, shards in sorted(per_station.items())
+        }
+        in_scope = tuple(sorted({sid for shards in per_station.values() for sid in shards}))
+        deferred = tuple(sorted({str(s).strip() for s in deferred_shard_ids if str(s).strip()}))
+        coverage = (
+            len([st for st in reported if st in set(expected)]) / len(expected)
+            if expected
+            else 1.0
+        )
+        resolved_shift_id = shift_id or f"shift-{shift_cutoff_ts_ms}"
+        reason = (
+            f"shift scope fixed at cutoff {shift_cutoff_ts_ms}: {len(in_scope)} locally received "
+            f"shard(s) across {len(reported)}/{len(expected) or len(reported)} station(s); "
+            f"{len(absent)} absent station(s) not imputed (neighbor borrowing disabled), "
+            f"{len(deferred)} late shard(s) deferred to next shift"
+        )
+        return ShiftScopeDecision(
+            shift_id=resolved_shift_id,
+            shift_cutoff_ts_ms=int(shift_cutoff_ts_ms),
+            expected_stations=expected,
+            reported_stations=reported,
+            absent_stations=absent,
+            in_scope_shards=in_scope,
+            deferred_shards=deferred,
+            station_shard_map=station_shard_map,
+            coverage_ratio=coverage,
+            borrow_neighbor_data=False,
+            reason=reason,
         )
 
     def verify_delta_fence(self, delta: WeightUpdateDelta) -> None:

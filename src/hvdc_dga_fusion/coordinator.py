@@ -22,10 +22,11 @@ from hvdc_dga_fusion.grid_ckpt_ledger.contracts import (
     DEFAULT_BASELINES_PPM,
     DEFAULT_SCALES_PPM,
     CalibrationSnapshot,
+    LedgerStateError,
 )
 from hvdc_dga_fusion.grid_ckpt_ledger.service import GridCheckpointLedger
 from hvdc_dga_fusion.oil_fault_accum.service import OilFaultAccumulator, extract_fault_signatures
-from hvdc_dga_fusion.substation_gas_feed.contracts import DEFAULT_SENTINELS
+from hvdc_dga_fusion.substation_gas_feed.contracts import DEFAULT_SENTINELS, FeedValidationError
 from hvdc_dga_fusion.substation_gas_feed.service import (
     FeedBatchSlicer,
     parse_telemetry_payload,
@@ -99,13 +100,57 @@ class HvdcDgaCoordinator:
         cutoff_ts_ms: int | None = None,
         micro_batch_size: int = 8,
     ) -> dict[str, object]:
-        """Execute full DGA fusion pipeline and commit atomically to the WAL ledger."""
+        """Execute full DGA fusion pipeline and commit atomically to the WAL ledger.
+
+        Idempotency & resume semantics:
+        - A completed ``commit_id`` always returns its originally committed
+          decision （原判别） without re-applying weight deltas.
+        - A received-but-uncommitted batch (crash between intake and commit) is
+          resumed from its originally received payload, never duplicated.
+        - The in-memory accumulator is mutated only after the ledger commit is
+          durable, so failed commits never diverge from the ledger.
+        """
         snap = self._sync_subsystems()
-        samples = parse_telemetry_payload(records, default_calib_version=snap.calib_version)
+
+        # Fast path: this order already committed -> replay the original decision.
+        replay = self._ledger.get_committed_replay(commit_id)
+        if replay is not None:
+            receipt, stored_response = replay
+            response = dict(stored_response)
+            response["commit"] = receipt.to_dict()
+            return response
+
+        # Crash resume: adopt the originally received payload （原单） if the order
+        # was received but never committed, so the retried output is identical.
+        pending = self._ledger.get_pending_ingest(commit_id)
+        if pending is not None:
+            eff_records: list[Mapping[str, object]] = [dict(r) for r in pending.records]
+            eff_cutoff = pending.cutoff_ts_ms
+            eff_micro_batch = pending.micro_batch_size
+        else:
+            eff_records = list(records)
+            eff_cutoff = cutoff_ts_ms
+            eff_micro_batch = micro_batch_size
+
+        samples = parse_telemetry_payload(eff_records, default_calib_version=snap.calib_version)
+
+        if pending is None:
+            self._ledger.begin_ingest(
+                commit_id=commit_id,
+                calib_version=snap.calib_version,
+                shard_ids=sorted({s.shard_id for s in samples}),
+                payload={
+                    "records": [dict(r) for r in eff_records],
+                    "cutoff_ts_ms": eff_cutoff,
+                    "micro_batch_size": int(eff_micro_batch),
+                    "calib_version": snap.calib_version,
+                },
+            )
+
         retracted = self._ledger.get_retracted_shards()
         feed_report = self._slicer.ingest_stream(
             samples,
-            cutoff_ts_ms=cutoff_ts_ms,
+            cutoff_ts_ms=eff_cutoff,
             retracted_shards=retracted,
         )
 
@@ -123,8 +168,8 @@ class HvdcDgaCoordinator:
 
         micro_batches = self._slicer.slice_micro_batches(
             feed_report.retained_samples,
-            batch_size=max(1, micro_batch_size),
-            cutoff_ts_ms=cutoff_ts_ms,
+            batch_size=max(1, int(eff_micro_batch)),
+            cutoff_ts_ms=eff_cutoff,
             calib_version=snap.calib_version,
         )
         acc = StationPartialAccumulator(calib_version=snap.calib_version)
@@ -137,7 +182,15 @@ class HvdcDgaCoordinator:
         decision = self._arbiter.evaluate_summary(summary, strict_fence=True)
         delta = self._accumulator.compute_delta(summary, attenuation=decision.attenuation_factor)
         self._arbiter.verify_delta_fence(delta)
-        score = self._accumulator.apply_delta(delta)
+        # Pure preview: no in-memory mutation before the ledger commit is durable.
+        score = self._accumulator.preview_apply(delta)
+
+        response: dict[str, object] = {
+            "feed": feed_report.to_dict(),
+            "summary": summary.to_dict(),
+            "arbitration": decision.to_dict(),
+            "fault_score": score.to_dict(),
+        }
 
         lock_rev = snap.lock_rev if expected_lock_rev is None else int(expected_lock_rev)
         receipt = self._ledger.commit_fusion_snapshot(
@@ -146,16 +199,102 @@ class HvdcDgaCoordinator:
             shard_ids=summary.shard_ids,
             updated_weights=score.weights_flat,
             expected_lock_rev=lock_rev,
+            decision_payload=response,
         )
         if receipt.deduplicated:
+            # Lost-receipt retry raced a completed commit: return the original
+            # decision; the accumulator was never mutated, so nothing to undo.
             self._sync_subsystems()
+            stored = self._ledger.get_committed_replay(commit_id)
+            if stored is not None:
+                response = dict(stored[1])
+            else:
+                # Legacy commit without a stored decision: rebuild the score
+                # section from ledger-synchronized weights for consistency.
+                response["fault_score"] = self._accumulator.score_signatures(
+                    delta.signatures
+                ).to_dict()
+            response["commit"] = receipt.to_dict()
+            return response
 
+        # Commit is durable: now apply the delta to the in-memory accumulator.
+        self._accumulator.apply_delta(delta)
+        response["commit"] = receipt.to_dict()
+        return response
+
+    def resume_pending_shards(self) -> dict[str, object]:
+        """Resume shards that were received but never committed （中断续跑）.
+
+        Re-runs each pending intake batch through the idempotent fuse pipeline
+        with its original payload; already-committed orders replay their stored
+        decision instead of double-applying.
+        """
+        pending = self._ledger.get_pending_ingests()
+        results: list[dict[str, object]] = []
+        for batch in pending:
+            try:
+                res = self.fuse_station_records(
+                    records=[dict(r) for r in batch.records],
+                    commit_id=batch.commit_id,
+                    cutoff_ts_ms=batch.cutoff_ts_ms,
+                    micro_batch_size=batch.micro_batch_size,
+                )
+                results.append(
+                    {
+                        "commit_id": batch.commit_id,
+                        "status": "committed",
+                        "shard_ids": list(res["commit"]["shard_ids"]),  # type: ignore[index]
+                        "deduplicated": bool(res["commit"]["deduplicated"]),  # type: ignore[index]
+                    }
+                )
+            except (ArbiterFenceError, FeedValidationError, LedgerStateError, ValueError) as exc:
+                results.append(
+                    {"commit_id": batch.commit_id, "status": "error", "error": str(exc)}
+                )
+        still_pending = self._ledger.get_pending_ingests()
         return {
+            "attempted": len(pending),
+            "committed": sum(1 for r in results if r["status"] == "committed"),
+            "results": results,
+            "still_pending": [b.commit_id for b in still_pending],
+            "pending_shard_ids": sorted({sid for b in still_pending for sid in b.shard_ids}),
+        }
+
+    def plan_shift_output(
+        self,
+        records: Sequence[Mapping[str, object]],
+        shift_cutoff_ts_ms: int,
+        expected_stations: Sequence[str] | None = None,
+        shift_id: str = "",
+    ) -> dict[str, object]:
+        """Arbitrate the current shift's output scope for sparse-station sites.
+
+        The decision is causal (cutoff-bounded) and strictly local: stations that
+        missed the shift are reported absent and never back-filled from neighbor
+        stations, keeping local gas ratios unbiased. Nothing is committed.
+        """
+        snap = self._sync_subsystems()
+        samples = parse_telemetry_payload(records, default_calib_version=snap.calib_version)
+        retracted = self._ledger.get_retracted_shards()
+        feed_report = self._slicer.ingest_stream(
+            samples,
+            cutoff_ts_ms=shift_cutoff_ts_ms,
+            retracted_shards=retracted,
+        )
+        if expected_stations is None:
+            expected = tuple(sorted({s.station_id for s in samples}))
+        else:
+            expected = tuple(sorted({str(st).strip() for st in expected_stations if str(st).strip()}))
+        decision = self._arbiter.arbitrate_shift_scope(
+            retained_samples=feed_report.retained_samples,
+            deferred_shard_ids=feed_report.excluded_future_shards,
+            expected_stations=expected,
+            shift_cutoff_ts_ms=shift_cutoff_ts_ms,
+            shift_id=shift_id,
+        )
+        return {
+            "shift_scope": decision.to_dict(),
             "feed": feed_report.to_dict(),
-            "summary": summary.to_dict(),
-            "arbitration": decision.to_dict(),
-            "fault_score": score.to_dict(),
-            "commit": receipt.to_dict(),
         }
 
     def publish_calibration(
@@ -223,6 +362,7 @@ class HvdcDgaCoordinator:
             "invalidated_versions": sorted(self._ledger.get_invalidated_versions()),
             "retracted_shards": sorted(self._ledger.get_retracted_shards()),
             "recent_commits": self._ledger.list_commits(limit=20),
+            "pending_ingests": [b.to_dict() for b in self._ledger.get_pending_ingests()],
             "quarantined_events": list(self._arbiter.quarantined_events[-10:]),
             "accumulator_signatures": list(extract_fault_signatures(
                 self._reducer.finalize_summary(StationPartialAccumulator(calib_version=snap.calib_version))

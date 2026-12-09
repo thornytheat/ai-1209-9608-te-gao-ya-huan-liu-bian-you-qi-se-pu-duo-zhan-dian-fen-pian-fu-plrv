@@ -185,8 +185,13 @@ class OilFaultAccumulator:
         self._pending_by_version.setdefault(summary.calib_version, []).append(delta)
         return delta
 
-    def apply_delta(self, delta: WeightUpdateDelta) -> FaultScoreSnapshot:
-        """Apply exponential decay and add clipped delta if version matches active fence."""
+    def preview_apply(self, delta: WeightUpdateDelta) -> FaultScoreSnapshot:
+        """Compute the post-apply score snapshot without mutating accumulator state.
+
+        This is the pure counterpart of :meth:`apply_delta`: identical arithmetic,
+        identical guards, but the accumulator weights and step counter are left
+        untouched so callers can persist the outcome before applying it.
+        """
         if delta.calib_version != self._calib_version:
             raise FaultAccumulationError(
                 f"stale delta version {delta.calib_version} blocked by active {self._calib_version}"
@@ -205,10 +210,16 @@ class OilFaultAccumulator:
             for w_old, d_val in zip(self._weights, delta.delta_flat):
                 val = Decimal(repr(w_old)) * dec_decay + Decimal(repr(d_val))
                 updated.append(float(val))
-        self._weights = updated
-        self._step_count += 1
-        self._pending_by_version.pop(delta.calib_version, None)
-        return self.score_signatures(delta.signatures)
+        return self._score_with_weights(delta.signatures, updated, self._step_count + 1)
+
+    def apply_delta(self, delta: WeightUpdateDelta) -> FaultScoreSnapshot:
+        """Apply exponential decay and add clipped delta if version matches active fence."""
+        score = self.preview_apply(delta)
+        if delta.active_samples > 0:
+            self._weights = [float(w) for w in score.weights_flat]
+            self._step_count += 1
+            self._pending_by_version.pop(delta.calib_version, None)
+        return score
 
     def predict_probabilities(self, signatures: Sequence[float]) -> tuple[float, ...]:
         """Evaluate current linear fault head logits -> shift-safe probabilities."""
@@ -223,15 +234,20 @@ class OilFaultAccumulator:
             logits.append(dot)
         return stable_softmax(logits)
 
-    def score_signatures(self, signatures: Sequence[float]) -> FaultScoreSnapshot:
-        """Return full structured fault prediction snapshot for given signatures."""
+    def _score_with_weights(
+        self,
+        signatures: Sequence[float],
+        weights: Sequence[float],
+        step_count: int,
+    ) -> FaultScoreSnapshot:
+        """Build a fault prediction snapshot from explicit weights and step count."""
         sig_len = 4
         logits_map: dict[str, float] = {}
         logits_vec: list[float] = []
         for cls_idx, cls_name in enumerate(FAULT_CLASSES):
             offset = cls_idx * sig_len
             dot = sum(
-                self._weights[offset + j] * float(signatures[j])
+                float(weights[offset + j]) * float(signatures[j])
                 for j in range(sig_len)
             )
             logits_map[cls_name] = dot
@@ -244,7 +260,11 @@ class OilFaultAccumulator:
             predicted_fault=best_cls,
             class_probabilities=prob_map,
             logits=logits_map,
-            weights_flat=tuple(self._weights),
-            step_count=self._step_count,
+            weights_flat=tuple(float(w) for w in weights),
+            step_count=step_count,
             quarantined_versions=tuple(sorted(self._quarantined_versions)),
         )
+
+    def score_signatures(self, signatures: Sequence[float]) -> FaultScoreSnapshot:
+        """Return full structured fault prediction snapshot for given signatures."""
+        return self._score_with_weights(signatures, self._weights, self._step_count)

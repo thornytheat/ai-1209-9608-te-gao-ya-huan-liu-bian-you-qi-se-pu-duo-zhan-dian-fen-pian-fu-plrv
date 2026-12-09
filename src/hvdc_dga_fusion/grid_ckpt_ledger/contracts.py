@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Mapping
 
 DEFAULT_BASELINES_PPM: dict[str, float] = {
     "h2": 28.0,
@@ -131,4 +132,34 @@ class RetractionReport:
             "new_lock_rev": self.new_lock_rev,
             "active_calib_version": self.active_calib_version,
             "reset_weights_flat": list(self.reset_weights_flat),
+        }
+
+
+@dataclass(frozen=True)
+class IngestBatchRecord:
+    """Received-but-not-yet-committed station shard batch tracked for crash resume."""
+
+    commit_id: str
+    calib_version: str
+    shard_ids: tuple[str, ...]
+    records: tuple[Mapping[str, object], ...]
+    cutoff_ts_ms: int | None
+    micro_batch_size: int
+    status: str = "received"
+    created_at_ms: int = 0
+
+    @property
+    def sample_count(self) -> int:
+        return len(self.records)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "commit_id": self.commit_id,
+            "calib_version": self.calib_version,
+            "shard_ids": list(self.shard_ids),
+            "sample_count": self.sample_count,
+            "cutoff_ts_ms": self.cutoff_ts_ms,
+            "micro_batch_size": self.micro_batch_size,
+            "status": self.status,
+            "created_at_ms": self.created_at_ms,
         }

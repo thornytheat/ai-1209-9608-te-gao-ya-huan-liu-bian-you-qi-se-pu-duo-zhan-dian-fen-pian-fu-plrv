@@ -38,3 +38,11 @@
 - SQLite database uses `PRAGMA journal_mode=WAL` and `PRAGMA synchronous=NORMAL`.
 - All state-mutating commits execute under `BEGIN IMMEDIATE` and verify `expected_lock_rev == current_lock_rev`; mismatches raise `OptimisticLockConflict`.
 - Repeated submissions with an identical `commit_id` return the previously recorded commit receipt without re-applying classifier weight deltas.
+
+## 4. Idempotent Replay, Intake Resume & Shift Arbitration
+
+1. **Original-Decision Replay**: Every fusion commit persists its full decision payload (feed report, reduced summary, arbitration, fault score) under `commit_id`. Any retry of the same `commit_id` — with identical, altered, or restarted input — returns the originally committed decision with `deduplicated=true`; the ledger weights, lock revision, and accumulator step count remain untouched.
+2. **Commit-Before-Apply**: The in-memory fault accumulator is mutated only after the ledger commit is durable. A failed commit (optimistic-lock conflict, fence rejection) leaves the accumulator byte-identical to the ledger state.
+3. **Received-Shard Journaling**: Each intake order is journaled in `ingest_batches` (status `received`) before fusion and atomically marked `committed` inside the commit transaction. After an interruption, `resume_pending_shards` (or `POST /api/v1/ingest/resume`) re-runs exactly the received-but-uncommitted batches from their original payloads — no shard is output twice and none is lost.
+4. **Shift Output Arbitration**: `plan_shift_output` (or `POST /api/v1/shifts/arbitrate`) fixes the current shift's output scope causally at `shift_cutoff_ts_ms`: only locally received shards at or before the cutoff are in scope, late shards are deferred to the next shift, and absent (sparse) stations are reported — never imputed from neighbor-station data, so local gas ratios stay unbiased.
+5. **Micro-Batch Resource Budget**: For a 400-record run, shuffled micro-batch fusion must match the full batch feature-for-feature while keeping elapsed time and peak `tracemalloc` memory within 2× of the full-batch execution (`run_microbatch_budget_probe`, enforced inside `run_linear_benchmark`).

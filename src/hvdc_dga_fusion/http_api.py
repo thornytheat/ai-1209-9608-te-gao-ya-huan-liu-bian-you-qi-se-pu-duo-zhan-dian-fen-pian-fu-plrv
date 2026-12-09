@@ -19,12 +19,14 @@ from hvdc_dga_fusion.substation_gas_feed.contracts import FeedValidationError
 ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Service readiness and active calibration version"},
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP API routes"},
-    {"method": "GET", "path": "/api/v1/snapshots", "summary": "Inspect calibration ledger and commits"},
+    {"method": "GET", "path": "/api/v1/snapshots", "summary": "Inspect calibration ledger, commits, and pending ingests"},
     {"method": "GET", "path": "/api/v1/replay/parity", "summary": "Run five-mode numerical parity check"},
     {"method": "POST", "path": "/api/v1/dga/fuse", "summary": "Fuse station DGA records and commit snapshot"},
     {"method": "POST", "path": "/api/v1/snapshots/publish", "summary": "Publish new calibration version"},
     {"method": "POST", "path": "/api/v1/snapshots/rollback", "summary": "Roll back calibration snapshot version"},
     {"method": "POST", "path": "/api/v1/shards/retract", "summary": "Retract late or corrupted station shard"},
+    {"method": "POST", "path": "/api/v1/ingest/resume", "summary": "Resume received-but-uncommitted shard batches"},
+    {"method": "POST", "path": "/api/v1/shifts/arbitrate", "summary": "Arbitrate current-shift output scope for sparse stations"},
 )
 
 
@@ -105,6 +107,23 @@ class DgaRouter:
                     shard_id=shard_id,
                     reason=str(body.get("reason", "late_sensor_fault")),
                     expected_lock_rev=body.get("expected_lock_rev"),
+                )
+                return 200, res
+
+            if verb == "POST" and path == "/api/v1/ingest/resume":
+                return 200, self._coord.resume_pending_shards()
+
+            if verb == "POST" and path == "/api/v1/shifts/arbitrate":
+                records = body.get("records")
+                cutoff = body.get("shift_cutoff_ts_ms")
+                if not isinstance(records, list) or cutoff is None:
+                    return 400, {"error": "records (list) and shift_cutoff_ts_ms (int) are required"}
+                expected = body.get("expected_stations")
+                res = self._coord.plan_shift_output(
+                    records=records,
+                    shift_cutoff_ts_ms=int(cutoff),
+                    expected_stations=[str(s) for s in expected] if isinstance(expected, list) else None,
+                    shift_id=str(body.get("shift_id", "")),
                 )
                 return 200, res
 

@@ -235,12 +235,110 @@ class ChromaReplayVerifier:
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         return elapsed_ms, latencies_ms
 
+    def _run_plan_pipeline(
+        self,
+        plan: Sequence[Sequence[GasTelemetrySample]],
+        snapshot: CalibrationSnapshot,
+    ) -> tuple[float, ...]:
+        """Run the coordinator-shaped fuse pipeline over a batch plan (single commit)."""
+        slicer = FeedBatchSlicer(default_calib_version=snapshot.calib_version)
+        normalizer = ChannelMaskNormalizer(snapshot)
+        reducer = DgaRatioReducer()
+        accum = OilFaultAccumulator(snapshot)
+        acc = StationPartialAccumulator(calib_version=snapshot.calib_version)
+        for chunk in plan:
+            report = slicer.ingest_stream(chunk)
+            scaled = normalizer.normalize_batch(report.retained_samples)
+            part = reducer.accumulate_frames(scaled.frames, calib_version=snapshot.calib_version)
+            acc = merge_partial_accumulators(acc, part)
+        summary = reducer.finalize_summary(acc)
+        delta = accum.compute_delta(summary)
+        score = accum.apply_delta(delta)
+        return summary.feature_vector + score.weights_flat
+
+    def run_microbatch_budget_probe(
+        self,
+        items: int = 400,
+        micro_batch_size: int = 8,
+        budget_ratio: float = 2.0,
+        seed: int = 101,
+        repeats: int = 3,
+    ) -> dict[str, object]:
+        """Compare shuffled micro-batch execution vs full batch on identical items.
+
+        Enforces the shift-handover budget: out-of-order micro-batch fusion must
+        stay within ``budget_ratio`` of the full-batch run for both elapsed time
+        and peak ``tracemalloc`` memory, while producing identical features.
+        """
+        snapshot = CalibrationSnapshot(
+            calib_version="calib-v1",
+            baselines_ppm=dict(DEFAULT_BASELINES_PPM),
+            scales_ppm=dict(DEFAULT_SCALES_PPM),
+        )
+        samples = generate_synthetic_station_stream(items, seed=seed)
+        shuffled = list(samples)
+        random.Random(seed + 1).shuffle(shuffled)
+        mbs = max(1, int(micro_batch_size))
+        micro_plan = [shuffled[i : i + mbs] for i in range(0, len(shuffled), mbs)]
+        full_plan = [list(samples)]
+
+        # Warm up caches, then take best-of-N timings for stability.
+        self._run_plan_pipeline(full_plan, snapshot)
+        self._run_plan_pipeline(micro_plan, snapshot)
+
+        def _best_ms(plan: Sequence[Sequence[GasTelemetrySample]]) -> float:
+            best = float("inf")
+            for _ in range(max(1, repeats)):
+                t0 = time.perf_counter()
+                self._run_plan_pipeline(plan, snapshot)
+                best = min(best, (time.perf_counter() - t0) * 1000.0)
+            return best
+
+        def _peak_kib(plan: Sequence[Sequence[GasTelemetrySample]]) -> float:
+            tracemalloc.start()
+            try:
+                self._run_plan_pipeline(plan, snapshot)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            return peak_bytes / 1024.0
+
+        full_ms = _best_ms(full_plan)
+        micro_ms = _best_ms(micro_plan)
+        full_peak_kib = _peak_kib(full_plan)
+        micro_peak_kib = _peak_kib(micro_plan)
+
+        full_feat = self._run_plan_pipeline(full_plan, snapshot)
+        micro_feat = self._run_plan_pipeline(micro_plan, snapshot)
+        parity_diff = _max_vec_diff(full_feat, micro_feat)
+
+        time_ratio = micro_ms / max(full_ms, 1e-9)
+        mem_ratio = micro_peak_kib / max(full_peak_kib, 1e-9)
+        budget_ok = (
+            time_ratio <= budget_ratio
+            and mem_ratio <= budget_ratio
+            and parity_diff <= self._tolerance
+        )
+        return {
+            "items": items,
+            "micro_batch_size": mbs,
+            "full_ms": round(full_ms, 3),
+            "micro_ms": round(micro_ms, 3),
+            "time_ratio": round(time_ratio, 3),
+            "full_peak_kib": round(full_peak_kib, 2),
+            "micro_peak_kib": round(micro_peak_kib, 2),
+            "mem_ratio": round(mem_ratio, 3),
+            "feature_parity_diff": parity_diff,
+            "budget_ratio": budget_ratio,
+            "budget_ok": budget_ok,
+        }
+
     def run_linear_benchmark(
         self,
         items: int = 2000,
         micro_batch_size: int = 16,
     ) -> BenchProbeReport:
-        """Measure linear runtime, P95 micro-batch latency, and peak tracemalloc memory."""
+        """Measure linear runtime, P95 latency, memory, and micro/full budget."""
         snapshot = CalibrationSnapshot(
             calib_version="calib-v1",
             baselines_ppm=dict(DEFAULT_BASELINES_PPM),
@@ -260,12 +358,23 @@ class ChromaReplayVerifier:
         finally:
             tracemalloc.stop()
 
+        budget = self.run_microbatch_budget_probe(
+            items=items, micro_batch_size=micro_batch_size
+        )
+
         sorted_lat = sorted(latencies) if latencies else [0.0]
         p95_idx = min(len(sorted_lat) - 1, int(0.95 * len(sorted_lat)))
         p95_ms = sorted_lat[p95_idx]
         throughput = (items / (full_ms / 1000.0)) if full_ms > 0 else 0.0
         ratio = full_ms / max(half_ms, 0.05)
-        linear_ok = ratio < 3.6 and (peak_bytes / 1024.0) < 32768.0
+        time_ratio = float(budget["time_ratio"])  # type: ignore[arg-type]
+        mem_ratio = float(budget["mem_ratio"])  # type: ignore[arg-type]
+        microbudget_ok = bool(budget["budget_ok"])
+        linear_ok = (
+            ratio < 3.6
+            and (peak_bytes / 1024.0) < 32768.0
+            and microbudget_ok
+        )
         return BenchProbeReport(
             items=items,
             elapsed_ms=full_ms,
@@ -274,6 +383,9 @@ class ChromaReplayVerifier:
             peak_memory_kib=peak_bytes / 1024.0,
             scaling_ratio_2n_to_n=ratio,
             linear_budget_ok=linear_ok,
+            micro_full_time_ratio=time_ratio,
+            micro_full_mem_ratio=mem_ratio,
+            microbatch_budget_ok=microbudget_ok,
         )
 
     def run_adversarial_fault_replay(self) -> FaultReplayReport:
